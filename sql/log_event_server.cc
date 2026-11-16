@@ -2373,12 +2373,12 @@ bool Format_description_log_event::write()
     my_b_safe_write().
   */
   uchar buff[ST_POST_HEADER_LEN_OFFSET];
-  const size_t buff_size= DBUG_IF("truncate_fde_common_header_len") ?
+  const size_t buff_size= DBUG_EVALUATE_IF("truncate_fde_common_header_len", true, false) ?
     ST_COMMON_HEADER_LEN_OFFSET : sizeof(buff);
   size_t rec_size= buff_size;
-  if (!DBUG_IF("truncate_fde_post_header_len"))
+  if (!DBUG_EVALUATE_IF("truncate_fde_post_header_len", true, false))
     rec_size += number_of_event_types;
-  if (!DBUG_IF("truncate_fde_used_checksum_alg"))
+  if (!DBUG_EVALUATE_IF("truncate_fde_used_checksum_alg", true, false))
     rec_size += BINLOG_CHECKSUM_ALG_DESC_LEN;
   int2store(buff + ST_BINLOG_VER_OFFSET,binlog_version);
   memcpy((char*) buff + ST_SERVER_VER_OFFSET,server_version,ST_SERVER_VER_LEN);
@@ -2419,9 +2419,9 @@ bool Format_description_log_event::write()
   }
   ret= write_header(rec_size) ||
        write_data(buff, buff_size) ||
-       (!DBUG_IF("truncate_fde_post_header_len") &&
+       (!DBUG_EVALUATE_IF("truncate_fde_post_header_len", true, false) &&
          write_data(post_header_len, number_of_event_types)) ||
-       (!DBUG_IF("truncate_fde_used_checksum_alg") &&
+       (!DBUG_EVALUATE_IF("truncate_fde_used_checksum_alg", true, false) &&
          write_data(&checksum_byte, sizeof(checksum_byte))) ||
        write_footer();
   if (no_checksum)
