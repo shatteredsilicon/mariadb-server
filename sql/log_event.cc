@@ -867,6 +867,7 @@ query_event_uncompress(const Format_description_log_event *description_event,
   ulong len = uint4korr(src + EVENT_LEN_OFFSET);
   const char *tmp = src;
   const char *end = src + len;
+  char *new_dst= NULL;
 
   // bad event
   if (unlikely(src_len < len))
@@ -929,7 +930,6 @@ query_event_uncompress(const Format_description_log_event *description_event,
   {
     if (*is_malloc)
       my_free(new_dst);
-    }
     return ER_BINLOG_UNCOMPRESS_ERROR;
   }
 
@@ -9258,14 +9258,14 @@ void User_var_log_event::pack_info(Protocol* protocol)
       char buf2[DECIMAL_MAX_STR_LENGTH+1];
       String str(buf2, sizeof(buf2), &my_charset_bin);
       buf.length(0);
-      decimal_digits_t precision= (uchar)val[0];
-      decimal_digits_t scale= (uchar)val[1];
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
       /* Values were intentionally corrupted in User_var_log_event::write */
       DBUG_EXECUTE_IF("corrupt_user_var_decimal_precision",
                       precision = 2; scale= 1;);
 
       if (precision == 0 || scale > precision ||
-          val_len < decimal_bin_size(precision, scale) + 2)
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
         return;
       my_decimal((const uchar *) (val + 2), val[0], val[1]).to_string(&str);
       if (user_var_append_name_part(protocol->thd, &buf, name, name_len) ||
@@ -9531,8 +9531,8 @@ bool User_var_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
     {
       char str_buf[200];
       int str_len= sizeof(str_buf) - 1;
-      decimal_digits_t precision= (uchar)val[0];
-      decimal_digits_t scale= (uchar)val[1];
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
       decimal_digit_t dec_buf[10];
       decimal_t dec;
       dec.len= 10;
@@ -9540,7 +9540,7 @@ bool User_var_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
 
       /* Verify decimal metadata as well as the actual length */
       if (precision == 0 || scale > precision ||
-          val_len < decimal_bin_size(precision, scale) + 2)
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
         goto err;
 
       bin2decimal((uchar*) val+2, &dec, precision, scale);
@@ -9683,10 +9683,10 @@ int User_var_log_event::do_apply_event(rpl_group_info *rgi)
       break;
     case DECIMAL_RESULT:
     {
-      decimal_digits_t precision= (uchar)val[0];
-      decimal_digits_t scale= (uchar)val[1];
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
       if (precision == 0 || scale > precision ||
-          val_len < decimal_bin_size(precision, scale) + 2)
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
       {
         rgi->rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR,
                     ER_THD(thd, ER_SLAVE_FATAL_ERROR),
@@ -12866,7 +12866,7 @@ Table_map_log_event::Table_map_log_event(const char *buf, uint event_len,
     */
     const_cast<char*>(m_dbnam)[m_dblen]= '\0';
     const_cast<char*>(m_tblnam)[m_tbllen]= '\0';
-    if (unlikely(ptr_after_colcnt + m_colcnt > buf + event_len))
+    if (unlikely(ptr_after_colcnt + m_colcnt > (const uchar*)buf + event_len))
     {
       my_free(m_memory);
       m_memory= NULL;

@@ -6282,7 +6282,7 @@ static int queue_event(Master_info* mi,const char* buf, ulong event_len)
   */
   if (buf[EVENT_TYPE_OFFSET] == FORMAT_DESCRIPTION_EVENT)
   {
-    if (unlikely(get_checksum_alg(buf, event_len, &checksum_alg)))
+    if (unlikely(get_checksum_alg((const uchar*) buf, event_len, &checksum_alg)))
     {
       error= ER_SLAVE_RELAY_LOG_WRITE_FAILURE;
       unlock_data_lock= FALSE;
