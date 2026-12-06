@@ -21,8 +21,6 @@ Warnings:
 Note	1050	Table 't2' already exists
 DROP PROCEDURE sp;
 DROP TABLE t1, t2;
-
-
 #
 # MDEV-26115: Crash when calling stored function in FOR loop argument
 #

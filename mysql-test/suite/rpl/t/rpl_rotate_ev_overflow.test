@@ -13,7 +13,7 @@ SET @@GLOBAL.debug_dbug= '+d,truncate_fde_post_header_len';
 
 # Use a specific binlog position to avoid the
 # test failing early from other metadata events
---let $binlog_start= query_get_value(SHOW BINLOG STATUS, Position, 1)
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
 # Generate the Rotate Event
 FLUSH BINARY LOGS;
 

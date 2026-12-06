@@ -5855,8 +5855,6 @@ drop table t1;
 #
 SELECT ( WITH RECURSIVE x AS ( WITH x AS ( SELECT 1 FROM t14 ) SELECT x ) , t14 AS ( SELECT 1 UNION SELECT 'x' FROM x ) SELECT x FROM x WHERE ( SELECT x FROM x ) ) ;
 ERROR 42S22: Unknown column 'x' in 'field list'
-
-
 #
 # MDEV-32724 Segmentation fault due to Deep Recursion in table.cc and sql_lex.cc
 #
@@ -5897,7 +5895,7 @@ select z from r
 union all
 select y * 2 from r where y < 10)
 select y from r;
-ERROR 42S22: Unknown column 'y' in 'SELECT'
+ERROR 42S22: Unknown column 'y' in 'field list'
 # The whole set of SELECTs is attached to CTE:
 with recursive r (z) as (
 select z + 1 from r where z < 2
