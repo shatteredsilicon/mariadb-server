@@ -1,4 +1,3 @@
---source include/have_perfschema.inc
 #
 # MDEV-6610 Assertion `thd->is_error() || thd->killed' failed in mysql_execute_command on executing an SP with repeated CREATE TABLE .. SELECT
 #
