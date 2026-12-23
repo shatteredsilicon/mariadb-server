@@ -1,0 +1,13 @@
+# MDEV-37710: routine cache invalidation during an ENUM function call loop
+ddl_gate_acquired
+1
+ready_gate_acquired
+1
+first_call_completed
+1
+ddl_completed
+1
+ready_gate_released
+1
+successful_calls
+2

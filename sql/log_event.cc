@@ -814,7 +814,26 @@ int binlog_buf_compress(const char *src, char *dst, uint32 len, uint32 *comlen)
     dst[1] = uchar(len);
     lenlen = 1;
   }
-  dst[0] = 0x80 | (lenlen & 0x07);
+
+  /*
+    Write the length of an event no replica can uncompress, so that a
+    replica's handling of one can be tested. Reaching a value this large
+    takes four length bytes, and the encoding above spends four only on
+    content of 16MB or more, so the injection sets the encoding as well
+    as the value. The compressed content still goes where those four
+    bytes place it, leaving the event well formed apart from the length
+    it claims.
+  */
+  DBUG_EXECUTE_IF("binlog_compress_corrupt_len",
+                  {
+                    dst[1]= 0xFF;
+                    dst[2]= 0xFF;
+                    dst[3]= 0xFF;
+                    dst[4]= 0xFC;
+                    lenlen= 4;
+                  });
+
+  dst[0]= 0x80 | (lenlen & 0x07);
 
   uLongf tmplen = (uLongf)*comlen - BINLOG_COMPRESSED_HEADER_LEN - lenlen - 1;
   if (compress((Bytef *)dst + BINLOG_COMPRESSED_HEADER_LEN + lenlen, &tmplen,
@@ -836,7 +855,7 @@ int binlog_buf_compress(const char *src, char *dst, uint32 len, uint32 *comlen)
       2) If *is_malloc is retuened as false, then 'dst' reuses the passed-in
          'buf'.
 
-   return zero if successful, non-zero otherwise.
+   return zero if successful, otherwise the error code the caller reports.
 */
 
 int
@@ -848,10 +867,11 @@ query_event_uncompress(const Format_description_log_event *description_event,
   ulong len = uint4korr(src + EVENT_LEN_OFFSET);
   const char *tmp = src;
   const char *end = src + len;
+  char *new_dst= NULL;
 
   // bad event
-  if (src_len < len )
-    return 1;
+  if (unlikely(src_len < len))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   DBUG_ASSERT((uchar)src[EVENT_TYPE_OFFSET] == QUERY_COMPRESSED_EVENT);
 
@@ -863,32 +883,33 @@ query_event_uncompress(const Format_description_log_event *description_event,
 
   tmp += common_header_len;
   // bad event
-  if (end <= tmp)
-    return 1;
+  if (unlikely(end <= tmp))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   uint db_len = (uint)tmp[Q_DB_LEN_OFFSET];
   uint16 status_vars_len= uint2korr(tmp + Q_STATUS_VARS_LEN_OFFSET);
 
   tmp += post_header_len + status_vars_len + db_len + 1;
   // bad event
-  if (end <= tmp)
-    return 1;
+  if (unlikely(end <= tmp))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   int32 comp_len = (int32)(len - (tmp - src) - 
                   (contain_checksum ? BINLOG_CHECKSUM_LEN : 0));
   uint32 un_len = binlog_get_uncompress_len(tmp);
 
   // bad event 
-  if (comp_len < 0 || un_len == 0)
-    return 1;
+  if (unlikely(comp_len < 0 || un_len == 0))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
-  *newlen = (ulong)(tmp - src) + un_len;
-  if(contain_checksum)
-    *newlen += BINLOG_CHECKSUM_LEN;
-  
-  uint32 alloc_size = (uint32)ALIGN_SIZE(*newlen);
-  char *new_dst = NULL;
+  if (unlikely(un_len > MAX_MAX_ALLOWED_PACKET))
+    return ER_TOO_BIG_FOR_UNCOMPRESS;
 
+  *newlen= (ulong)(tmp - src) + un_len;
+  if (contain_checksum)
+    *newlen+= BINLOG_CHECKSUM_LEN;
+
+  size_t alloc_size= ALIGN_SIZE(*newlen);
   
   if (alloc_size <= buf_size) 
   {
@@ -898,9 +919,8 @@ query_event_uncompress(const Format_description_log_event *description_event,
   {
     new_dst = (char *)my_malloc(alloc_size, MYF(MY_WME));
     if (!new_dst)
-      return 1;
-
-    *is_malloc = true;
+      return ER_BINLOG_UNCOMPRESS_ERROR;
+    *is_malloc= true;
   }
 
   /* copy the head*/
@@ -910,10 +930,7 @@ query_event_uncompress(const Format_description_log_event *description_event,
   {
     if (*is_malloc)
       my_free(new_dst);
-
-    *is_malloc = false;
-
-    return 1;
+    return ER_BINLOG_UNCOMPRESS_ERROR;
   }
 
   new_dst[EVENT_TYPE_OFFSET] = QUERY_EVENT;
@@ -940,9 +957,8 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
   char *new_dst = NULL;
   const char *end = tmp + len;
 
-  // bad event
-  if (src_len < len)
-    return 1;
+  if (unlikely(src_len < len))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   DBUG_ASSERT(LOG_EVENT_IS_ROW_COMPRESSED(type));
 
@@ -957,9 +973,8 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
       which includes length bytes
     */
 
-    // bad event
-    if (end - tmp <= 2)
-      return 1;
+    if (unlikely(end - tmp <= 2))
+      return ER_BINLOG_UNCOMPRESS_ERROR;
 
     uint16 var_header_len= uint2korr(tmp);
     DBUG_ASSERT(var_header_len >= 2);
@@ -978,9 +993,8 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
       (type - WRITE_ROWS_COMPRESSED_EVENT_V1 + WRITE_ROWS_EVENT_V1);
   }
 
-  //bad event
-  if (end <= tmp)
-    return 1;
+  if (unlikely(end <= tmp))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   ulong m_width = net_field_length((uchar **)&tmp);
   tmp += (m_width + 7) / 8;
@@ -990,20 +1004,20 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
     tmp += (m_width + 7) / 8;
   }
 
-  //bad event
-  if (end <= tmp)
-    return 1;
+  if (unlikely(end <= tmp))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
-  uint32 un_len = binlog_get_uncompress_len(tmp);
-  //bad event
-  if (un_len == 0)
-    return 1;
+  uint32 un_len= binlog_get_uncompress_len(tmp);
+  if (unlikely(un_len == 0))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
-  int32 comp_len = (int32)(len - (tmp - src) - 
-    (contain_checksum ? BINLOG_CHECKSUM_LEN : 0));
-  //bad event
-  if (comp_len <=0)
-    return 1;
+  if (unlikely(un_len > MAX_MAX_ALLOWED_PACKET))
+    return ER_TOO_BIG_FOR_UNCOMPRESS;
+
+  int32 comp_len= (int32)(len - (tmp - src) -
+                          (contain_checksum ? BINLOG_CHECKSUM_LEN : 0));
+  if (unlikely(comp_len <= 0))
+    return ER_BINLOG_UNCOMPRESS_ERROR;
 
   *newlen = ulong(tmp - src) + un_len;
   if(contain_checksum)
@@ -1020,9 +1034,8 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
   {
     new_dst = (char *)my_malloc(alloc_size, MYF(MY_WME));
     if (!new_dst)
-      return 1;
-
-    *is_malloc = true;
+      return ER_BINLOG_UNCOMPRESS_ERROR;
+    *is_malloc= true;
   }
 
   /* Copy the head. */
@@ -1033,8 +1046,7 @@ row_log_event_uncompress(const Format_description_log_event *description_event,
   {
     if (*is_malloc)
       my_free(new_dst);
-
-    return 1;
+    return ER_BINLOG_UNCOMPRESS_ERROR;
   }
 
   new_dst[EVENT_TYPE_OFFSET] = type;
@@ -2011,7 +2023,7 @@ Log_event* Log_event::read_log_event(const char* buf, uint event_len,
                                      my_bool crc_check,
                                      my_bool print_errors)
 {
-  Log_event* ev;
+  Log_event* ev= nullptr;
   enum enum_binlog_checksum_alg alg;
   DBUG_ENTER("Log_event::read_log_event(char*,...)");
   DBUG_ASSERT(fdle != 0);
@@ -2029,14 +2041,21 @@ Log_event* Log_event::read_log_event(const char* buf, uint event_len,
   }
 
   uint event_type= (uchar)buf[EVENT_TYPE_OFFSET];
+  switch (event_type) {
+  case FORMAT_DESCRIPTION_EVENT:
+    // If event is FD the descriptor is in it.
+    if (unlikely(get_checksum_alg((const uchar*)buf, event_len, &alg)))
+      goto exit;
+    break;
+  case START_EVENT_V3:
   // all following START events in the current file are without checksum
-  if (event_type == START_EVENT_V3)
     (const_cast< Format_description_log_event *>(fdle))->checksum_alg= BINLOG_CHECKSUM_ALG_OFF;
+    // fall-through
+  default:
   /*
     CRC verification by SQL and Show-Binlog-Events master side.
     The caller has to provide @fdle->checksum_alg to
     be the last seen FD's (A) descriptor.
-    If event is FD the descriptor is in it.
     Notice, FD of the binlog can be only in one instance and therefore
     Show-Binlog-Events executing master side thread needs just to know
     the only FD's (A) value -  whereas RL can contain more.
@@ -2051,11 +2070,9 @@ Log_event* Log_event::read_log_event(const char* buf, uint event_len,
 
     Notice, a pre-checksum FD version forces alg := BINLOG_CHECKSUM_ALG_UNDEF.
   */
-  alg= (event_type != FORMAT_DESCRIPTION_EVENT) ?
-    fdle->checksum_alg : get_checksum_alg(buf, event_len);
+    alg= fdle->checksum_alg;
   // Emulate the corruption during reading an event
   DBUG_EXECUTE_IF("corrupt_read_log_event_char",
-    if (event_type != FORMAT_DESCRIPTION_EVENT)
     {
       char *debug_event_buf_c = (char *)buf;
       int debug_cor_pos = rand() % (event_len - BINLOG_CHECKSUM_LEN);
@@ -2064,8 +2081,8 @@ Log_event* Log_event::read_log_event(const char* buf, uint event_len,
       DBUG_SET("-d,corrupt_read_log_event_char");
     }
   );                                                 
-  if (crc_check &&
-      event_checksum_test((uchar *) buf, event_len, alg))
+  }
+  if (crc_check && event_checksum_test((uchar *) buf, event_len, alg))
   {
 #ifdef MYSQL_CLIENT
     *error= "Event crc check failed! Most likely there is event corruption.";
@@ -4987,8 +5004,8 @@ Query_compressed_log_event::Query_compressed_log_event(const char *buf,
 {
   if(query)
   {
-    uint32 un_len=binlog_get_uncompress_len(query);
-    if (!un_len)
+    uint32 un_len= binlog_get_uncompress_len(query);
+    if (unlikely(!un_len || un_len > MAX_MAX_ALLOWED_PACKET))
     {
       query = 0;
       return;
@@ -6492,32 +6509,38 @@ Format_description_log_event(const char* buf,
    common_header_len(0), post_header_len(NULL), event_type_permutation(0)
 {
   DBUG_ENTER("Format_description_log_event::Format_description_log_event(char*,...)");
-  if (!Start_log_event_v3::is_valid())
+  if (unlikely(
+      event_len < LOG_EVENT_MINIMAL_HEADER_LEN + ST_POST_HEADER_LEN_OFFSET ||
+      !Start_log_event_v3::is_valid()))
     DBUG_VOID_RETURN; /* sanity check */
   buf+= LOG_EVENT_MINIMAL_HEADER_LEN;
-  if ((common_header_len=buf[ST_COMMON_HEADER_LEN_OFFSET]) < OLD_HEADER_LEN)
+  if (unlikely(
+      (common_header_len=buf[ST_COMMON_HEADER_LEN_OFFSET]) < OLD_HEADER_LEN))
     DBUG_VOID_RETURN; /* sanity check */
   number_of_event_types=
-    event_len - (LOG_EVENT_MINIMAL_HEADER_LEN + ST_COMMON_HEADER_LEN_OFFSET + 1);
+    event_len - (LOG_EVENT_MINIMAL_HEADER_LEN + ST_POST_HEADER_LEN_OFFSET);
   DBUG_PRINT("info", ("common_header_len=%d number_of_event_types=%d",
                       common_header_len, number_of_event_types));
   /* If alloc fails, we'll detect it in is_valid() */
 
-  post_header_len= (uint8*) my_memdup((uchar*)buf+ST_COMMON_HEADER_LEN_OFFSET+1,
-                                      number_of_event_types*
-                                      sizeof(*post_header_len),
-                                      MYF(0));
   calc_server_version_split();
+  buf+= ST_POST_HEADER_LEN_OFFSET;
   if (!is_version_before_checksum(&server_version_split))
   {
-    /* the last bytes are the checksum alg desc and value (or value's room) */
+    /* the last bytes are the checksum alg desc */
+    if (unlikely(number_of_event_types < BINLOG_CHECKSUM_ALG_DESC_LEN))
+      DBUG_VOID_RETURN; /* sanity check: But there are no last bytes. */
     number_of_event_types -= BINLOG_CHECKSUM_ALG_DESC_LEN;
-    checksum_alg= (enum_binlog_checksum_alg)post_header_len[number_of_event_types];
+    checksum_alg= (enum_binlog_checksum_alg)buf[number_of_event_types];
   }
   else
   {
     checksum_alg= BINLOG_CHECKSUM_ALG_UNDEF;
   }
+  post_header_len= (uint8*) my_memdup(buf,
+                                      number_of_event_types*
+                                      sizeof(*post_header_len),
+                                      MYF(0));
   reset_crypto();
 
   DBUG_VOID_RETURN;
@@ -6532,9 +6555,15 @@ bool Format_description_log_event::write()
     We don't call Start_log_event_v3::write() because this would make 2
     my_b_safe_write().
   */
-  uchar buff[START_V3_HEADER_LEN+1];
-  size_t rec_size= sizeof(buff) + BINLOG_CHECKSUM_ALG_DESC_LEN +
-                   number_of_event_types;
+  uchar buff[ST_POST_HEADER_LEN_OFFSET];
+  const size_t buff_size= DBUG_EVALUATE_IF("truncate_fde_common_header_len",
+                                           ST_COMMON_HEADER_LEN_OFFSET,
+                                           sizeof(buff));
+  size_t rec_size= buff_size;
+  if (!DBUG_EVALUATE_IF("truncate_fde_post_header_len", true, false))
+    rec_size += number_of_event_types;
+  if (!DBUG_EVALUATE_IF("truncate_fde_used_checksum_alg", true, false))
+    rec_size += BINLOG_CHECKSUM_ALG_DESC_LEN;
   int2store(buff + ST_BINLOG_VER_OFFSET,binlog_version);
   memcpy((char*) buff + ST_SERVER_VER_OFFSET,server_version,ST_SERVER_VER_LEN);
   if (!dont_set_created)
@@ -6573,9 +6602,11 @@ bool Format_description_log_event::write()
     checksum_alg= BINLOG_CHECKSUM_ALG_CRC32;  // Forcing (V) room to fill anyway
   }
   ret= write_header(rec_size) ||
-       write_data(buff, sizeof(buff)) ||
-       write_data(post_header_len, number_of_event_types) ||
-       write_data(&checksum_byte, sizeof(checksum_byte)) ||
+       write_data(buff, buff_size) ||
+       (!DBUG_EVALUATE_IF("truncate_fde_post_header_len", true, false) &&
+         write_data(post_header_len, number_of_event_types)) ||
+       (!DBUG_EVALUATE_IF("truncate_fde_used_checksum_alg", true, false) &&
+         write_data(&checksum_byte, sizeof(checksum_byte))) ||
        write_footer();
   if (no_checksum)
     checksum_alg= BINLOG_CHECKSUM_ALG_OFF;
@@ -6762,35 +6793,50 @@ Format_description_log_event::is_version_before_checksum(const master_version_sp
 }
 
 /**
-   @param buf buffer holding serialized FD event
-   @param len netto (possible checksum is stripped off) length of the event buf
-   
-   @return  the version-safe checksum alg descriptor where zero
+   @param buf buffer holding serialized FD event including the 4-byte checksum
+   @param len length of the event buf
+   @param alg output the version-safe checksum alg descriptor where zero
             designates no checksum, 255 - the orginator is
             checksum-unaware (effectively no checksum) and the actual
             [1-254] range alg descriptor.
+   @return whether this is an invalid FD event
 */
-enum enum_binlog_checksum_alg get_checksum_alg(const char* buf, ulong len)
+bool get_checksum_alg(const uchar *buf, ulong len,
+                      enum enum_binlog_checksum_alg *alg)
 {
-  enum enum_binlog_checksum_alg ret;
+  constexpr ptrdiff_t POST_HEADER_LEN_OFFSET=
+    LOG_EVENT_MINIMAL_HEADER_LEN + ST_POST_HEADER_LEN_OFFSET;
   char version[ST_SERVER_VER_LEN];
 
   DBUG_ENTER("get_checksum_alg");
   DBUG_ASSERT(buf[EVENT_TYPE_OFFSET] == FORMAT_DESCRIPTION_EVENT);
 
+  if (unlikely(len < POST_HEADER_LEN_OFFSET))
+    DBUG_RETURN(true);
   memcpy(version,
          buf + LOG_EVENT_MINIMAL_HEADER_LEN + ST_SERVER_VER_OFFSET,
          ST_SERVER_VER_LEN);
   version[ST_SERVER_VER_LEN - 1]= 0;
   
   Format_description_log_event::master_version_split version_split(version);
-  ret= Format_description_log_event::is_version_before_checksum(&version_split)
-    ? BINLOG_CHECKSUM_ALG_UNDEF
-    : (enum_binlog_checksum_alg)buf[len - BINLOG_CHECKSUM_LEN - BINLOG_CHECKSUM_ALG_DESC_LEN];
-  DBUG_ASSERT(ret == BINLOG_CHECKSUM_ALG_OFF ||
-              ret == BINLOG_CHECKSUM_ALG_UNDEF ||
-              ret == BINLOG_CHECKSUM_ALG_CRC32);
-  DBUG_RETURN(ret);
+  if (Format_description_log_event::is_version_before_checksum(&version_split))
+    *alg= BINLOG_CHECKSUM_ALG_UNDEF;
+  else
+  {
+    /*
+      len >= POST_HEADER_LEN_OFFSET >
+      BINLOG_CHECKSUM_LEN + BINLOG_CHECKSUM_ALG_DESC_LEN
+    */
+    ulong checksum_alg_offset=
+      len - BINLOG_CHECKSUM_LEN - BINLOG_CHECKSUM_ALG_DESC_LEN;
+    if (unlikely(checksum_alg_offset < POST_HEADER_LEN_OFFSET))
+      DBUG_RETURN(true);
+    *alg= static_cast<enum_binlog_checksum_alg>(buf[checksum_alg_offset]);
+  }
+  DBUG_ASSERT(*alg == BINLOG_CHECKSUM_ALG_OFF ||
+              *alg == BINLOG_CHECKSUM_ALG_UNDEF ||
+              *alg == BINLOG_CHECKSUM_ALG_CRC32);
+  DBUG_RETURN(false);
 }
 
 Start_encryption_log_event::Start_encryption_log_event(
@@ -9212,6 +9258,15 @@ void User_var_log_event::pack_info(Protocol* protocol)
       char buf2[DECIMAL_MAX_STR_LENGTH+1];
       String str(buf2, sizeof(buf2), &my_charset_bin);
       buf.length(0);
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
+      /* Values were intentionally corrupted in User_var_log_event::write */
+      DBUG_EXECUTE_IF("corrupt_user_var_decimal_precision",
+                      precision = 2; scale= 1;);
+
+      if (precision == 0 || scale > precision ||
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
+        return;
       my_decimal((const uchar *) (val + 2), val[0], val[1]).to_string(&str);
       if (user_var_append_name_part(protocol->thd, &buf, name, name_len) ||
           buf.append(buf2))
@@ -9395,6 +9450,9 @@ bool User_var_log_event::write()
       buf2[1]= (char)dec->frac;
       decimal2bin((decimal_t*)val, buf2+2, buf2[0], buf2[1]);
       val_len= decimal_bin_size(buf2[0], buf2[1]) + 2;
+      /* Leave val_len honest and lie about the metadata. */
+      DBUG_EXECUTE_IF("corrupt_user_var_decimal_precision",
+                      buf2[0]= 65; buf2[1]= 0;);
       break;
     }
     case STRING_RESULT:
@@ -9473,12 +9531,17 @@ bool User_var_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
     {
       char str_buf[200];
       int str_len= sizeof(str_buf) - 1;
-      int precision= (int)val[0];
-      int scale= (int)val[1];
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
       decimal_digit_t dec_buf[10];
       decimal_t dec;
       dec.len= 10;
       dec.buf= dec_buf;
+
+      /* Verify decimal metadata as well as the actual length */
+      if (precision == 0 || scale > precision ||
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
+        goto err;
 
       bin2decimal((uchar*) val+2, &dec, precision, scale);
       decimal2string(&dec, str_buf, &str_len, 0, 0, 0);
@@ -9620,12 +9683,15 @@ int User_var_log_event::do_apply_event(rpl_group_info *rgi)
       break;
     case DECIMAL_RESULT:
     {
-      if (val_len < 3)
+      int precision= (uchar)val[0];
+      int scale= (uchar)val[1];
+      if (precision == 0 || scale > precision ||
+          val_len < (size_t)(decimal_bin_size(precision, scale) + 2))
       {
         rgi->rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR,
                     ER_THD(thd, ER_SLAVE_FATAL_ERROR),
                     "Invalid variable length at User var event");
-        return 1;
+        DBUG_RETURN(1);
       }
       Item_decimal *dec= new (thd->mem_root) Item_decimal(thd, (uchar*) val+2, val[0], val[1]);
       it= dec;
@@ -11028,9 +11094,17 @@ Rows_log_event::Rows_log_event(const char *buf, uint event_len,
       case RW_V_EXTRAINFO_TAG:
       {
         /* Have an 'extra info' section, read it in */
-        assert((end - pos) >= EXTRA_ROW_INFO_HDR_BYTES);
+        if (unlikely((end - pos) <= EXTRA_ROW_INFO_LEN_OFFSET))
+        {
+          m_cols.bitmap= 0;
+          DBUG_VOID_RETURN;
+        }
         uint8 infoLen= pos[EXTRA_ROW_INFO_LEN_OFFSET];
-        assert((end - pos) >= infoLen);
+        if (unlikely(infoLen < EXTRA_ROW_INFO_HDR_BYTES || (end-pos) < infoLen))
+        {
+          m_cols.bitmap= 0;
+          DBUG_VOID_RETURN;
+        }
         /* Just store/use the first tag of this type, skip others */
         if (likely(!m_extra_row_data))
         {
@@ -11142,9 +11216,13 @@ Rows_log_event::Rows_log_event(const char *buf, uint event_len,
 
 void Rows_log_event::uncompress_buf()
 {
-  uint32 un_len = binlog_get_uncompress_len((char *)m_rows_buf);
-  if (!un_len)
+  uint32 un_len= binlog_get_uncompress_len((char*) m_rows_buf);
+  if (unlikely(!un_len || un_len > MAX_MAX_ALLOWED_PACKET))
+  {
+    /* my_bitmap_free() nulls m_cols.bitmap, which is_valid() rejects. */
+    my_bitmap_free(&m_cols);
     return;
+  }
 
   uchar *new_buf= (uchar*) my_malloc(ALIGN_SIZE(un_len), MYF(MY_WME));
   if (new_buf)
@@ -11166,7 +11244,7 @@ void Rows_log_event::uncompress_buf()
       my_free(new_buf);
     }
   }
-  m_cols.bitmap= 0; // catch it in is_valid
+  my_bitmap_free(&m_cols); // catch it in is_valid
 }
 
 Rows_log_event::~Rows_log_event()
@@ -12750,6 +12828,14 @@ Table_map_log_event::Table_map_log_event(const char *buf, uint event_len,
   VALIDATE_BYTES_READ(ptr_tbllen, buf, event_len);
   m_tbllen= *(uchar*) ptr_tbllen;
 
+  /*
+    If either the database or table name is too long, return before allocating
+    memory for the event, so future validity checks on this event (i.e.
+    is_valid()) return false.
+  */
+  if (unlikely(m_dblen > NAME_LEN || m_tbllen > NAME_LEN))
+    DBUG_VOID_RETURN;
+
   /* Length of table name + counter + terminating null */
   uchar const *const ptr_colcnt= ptr_tbllen + m_tbllen + 2;
   uchar *ptr_after_colcnt= (uchar*) ptr_colcnt;
@@ -12773,12 +12859,43 @@ Table_map_log_event::Table_map_log_event(const char *buf, uint event_len,
     /* Copy the different parts into their memory */
     strncpy(const_cast<char*>(m_dbnam), (const char*)ptr_dblen  + 1, m_dblen + 1);
     strncpy(const_cast<char*>(m_tblnam), (const char*)ptr_tbllen + 1, m_tbllen + 1);
+    /*
+      Future uses of the database and table name require a null-terminating
+      string, but the source string from the above copy may not have one, and
+      strncpy will not add one. So always add it to ensure it exists.
+    */
+    const_cast<char*>(m_dbnam)[m_dblen]= '\0';
+    const_cast<char*>(m_tblnam)[m_tbllen]= '\0';
+    if (unlikely(ptr_after_colcnt + m_colcnt > (const uchar*)buf + event_len))
+    {
+      my_free(m_memory);
+      m_memory= NULL;
+      DBUG_VOID_RETURN;
+    }
     memcpy(m_coltype, ptr_after_colcnt, m_colcnt);
 
     ptr_after_colcnt= ptr_after_colcnt + m_colcnt;
     VALIDATE_BYTES_READ(ptr_after_colcnt, buf, event_len);
     m_field_metadata_size= net_field_length(&ptr_after_colcnt);
-    if(m_field_metadata_size <= (m_colcnt * 2))
+    DBUG_EXECUTE_IF("corrupt_table_map_field_metadata_size_read",
+                    m_field_metadata_size= (1 << 20););
+
+    /*
+      Ensure the field metadata block covers the metadata the declared
+      column types consume.
+    */
+    size_t metadata_needed= 0;
+    for (ulong i= 0; i < m_colcnt; i++)
+      metadata_needed+= table_def::field_metadata_length(m_coltype[i]);
+    if (unlikely(m_field_metadata_size < metadata_needed))
+    {
+      m_coltype= NULL;
+      my_free(m_memory);
+      m_memory= NULL;
+      DBUG_VOID_RETURN;
+    }
+
+    if (m_field_metadata_size <= (m_colcnt * 2))
     {
       uint num_null_bytes= (m_colcnt + 7) / 8;
       m_meta_memory= (uchar *)my_multi_malloc(MYF(MY_WME),
@@ -15259,19 +15376,35 @@ Heartbeat_log_event::Heartbeat_log_event(const char* buf, ulong event_len,
                     const Format_description_log_event* description_event)
   :Log_event(buf, description_event)
 {
-  uint8 header_size= description_event->common_header_len;
-  if (log_pos == 0)
-  {
-    log_pos= uint8korr(buf + header_size);
-    log_ident= buf + header_size + HB_SUB_HEADER_LEN;
-    ident_len= event_len - (header_size + HB_SUB_HEADER_LEN);
-  }
-  else
-  {
-    log_ident= buf + header_size;
-    ident_len = event_len - header_size;
-  }
+  ident_len= 0;
+  log_ident= NULL;
 
+  uint sub_header_len= (log_pos == 0) ? HB_SUB_HEADER_LEN : 0;
+  uint all_headers_len= description_event->common_header_len + sub_header_len;
+
+  /*
+    The comparison is <= rather than <, so an event whose length stops exactly
+    at the headers is rejected along with a shorter one.
+
+      * A shorter event must be rejected out of necessity. ident_len is
+        unsigned, so the subtraction below would wrap and the caller would
+        read the log file name from far past the event.
+      * An event of exactly the header length must be rejected as policy. It
+        carries no log file name, and a heartbeat that names no binary log
+        file tells the replica nothing it can compare its own coordinates
+        against.
+
+    Leaving log_ident at NULL is what reports both to the caller, through
+    is_valid().
+  */
+  if (event_len <= all_headers_len)
+    return;
+
+  if (log_pos == 0)
+    log_pos= uint8korr(buf + description_event->common_header_len);
+
+  log_ident= buf + all_headers_len;
+  ident_len= event_len - all_headers_len;
 }
 #endif
 
