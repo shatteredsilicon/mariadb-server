@@ -1104,7 +1104,7 @@ Sp_handler::sp_drop_routine_internal(THD *thd,
   sp_cache **spc= get_cache(thd);
   DBUG_ASSERT(spc);
   if ((sp= sp_cache_lookup(spc, name)))
-    sp_cache_flush_obsolete(spc, &sp);
+    sp_cache_flush_obsolete(spc, &sp, sp_cache_version());
   DBUG_RETURN(SP_OK);
 }
 
@@ -2782,10 +2782,11 @@ int Sp_handler::sp_cache_routine(THD *thd,
   DBUG_ASSERT(spc);
 
   *sp= sp_cache_lookup(spc, name);
+  thd->set_sp_cache_version_if_needed(sp_cache_version());
 
   if (*sp)
   {
-    sp_cache_flush_obsolete(spc, sp);
+    sp_cache_flush_obsolete(spc, sp, thd->sp_cache_version());
     if (*sp)
       DBUG_RETURN(SP_OK);
   }
